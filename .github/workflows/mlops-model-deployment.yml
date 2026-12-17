@@ -115,26 +115,31 @@ jobs:
         uses: azure/setup-kubectl@v3
       
       - name: Configure kubectl
+        id: configure-kubectl
+        env:
+          KUBECONFIG_B64: ${{ secrets.KUBECONFIG }}
         run: |
-          if [ -z "${{ secrets.KUBECONFIG }}" ]; then
-            echo "⚠️ KUBECONFIG secret not set, skipping deployment"
+          if [ -z "$KUBECONFIG_B64" ]; then
+            echo "skip_deploy=true" >> "$GITHUB_OUTPUT"
+            echo "KUBECONFIG secret not set, skipping deployment"
             exit 0
           fi
-          echo "${{ secrets.KUBECONFIG }}" | base64 -d > kubeconfig
-          export KUBECONFIG=./kubeconfig
+          echo "$KUBECONFIG_B64" | base64 -d > kubeconfig
+          echo "KUBECONFIG=$PWD/kubeconfig" >> "$GITHUB_ENV"
+          echo "skip_deploy=false" >> "$GITHUB_OUTPUT"
           kubectl get nodes || echo "⚠️ Cannot connect to cluster, skipping deployment"
         continue-on-error: true
       
       - name: Deploy Canary
+        if: steps.configure-kubectl.outputs.skip_deploy != 'true'
         run: |
-          export KUBECONFIG=./kubeconfig
           # Deploy canary version (10% traffic)
           kubectl set image deployment/ml-service ml-service=${{ secrets.DOCKER_REGISTRY_URL }}/eshelf/ml-service:${{ github.sha }} -n eshelf-prod
           kubectl scale deployment ml-service-canary --replicas=1 -n eshelf-prod || true
       
       - name: Run Smoke Tests
+        if: steps.configure-kubectl.outputs.skip_deploy != 'true'
         run: |
-          export KUBECONFIG=./kubeconfig
           # Wait for canary to be ready
           kubectl wait --for=condition=available --timeout=300s deployment/ml-service-canary -n eshelf-prod
           
@@ -142,9 +147,8 @@ jobs:
           curl -f http://ml-service-canary.eshelf-prod.svc.cluster.local:8000/health || exit 1
       
       - name: Promote to Production
-        if: success()
+        if: success() && steps.configure-kubectl.outputs.skip_deploy != 'true'
         run: |
-          export KUBECONFIG=./kubeconfig
           # Scale up production
           kubectl set image deployment/ml-service ml-service=${{ secrets.DOCKER_REGISTRY_URL }}/eshelf/ml-service:${{ github.sha }} -n eshelf-prod
           kubectl rollout status deployment/ml-service -n eshelf-prod
@@ -153,9 +157,8 @@ jobs:
           kubectl scale deployment ml-service-canary --replicas=0 -n eshelf-prod || true
       
       - name: Rollback on Failure
-        if: failure()
+        if: failure() && steps.configure-kubectl.outputs.skip_deploy != 'true'
         run: |
-          export KUBECONFIG=./kubeconfig
           kubectl rollout undo deployment/ml-service -n eshelf-prod
           kubectl scale deployment ml-service-canary --replicas=0 -n eshelf-prod || true
 
